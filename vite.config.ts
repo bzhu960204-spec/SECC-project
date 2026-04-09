@@ -11,6 +11,12 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
+      // PDF generation backend (Node + Puppeteer)
+      '/api/pdf': {
+        target: 'http://localhost:3001',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/api\/pdf/, '/pdf'),
+      },
       // SEC EDGAR submissions / company data  (data.sec.gov)
       '/api/sec-data': {
         target: 'https://data.sec.gov',

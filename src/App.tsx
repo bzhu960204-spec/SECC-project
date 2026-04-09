@@ -72,31 +72,113 @@ function buildFilingUrl(cik: string, accessionNumber: string, primaryDocument: s
   return `${SEC_ARCHIVES_URL}/${Number(cik)}/${accessionNumber.replaceAll('-', '')}/${primaryDocument}`
 }
 
-async function downloadAsPdf(htmlText: string, filename: string): Promise<void> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { default: html2pdf } = (await import('html2pdf.js')) as any
-  const container = document.createElement('div')
-  container.style.cssText = 'position:absolute;left:-9999px;top:0;width:210mm'
-  container.innerHTML = htmlText
-  document.body.appendChild(container)
-  try {
-    await html2pdf()
-      .set({
-        margin: 0.5,
-        filename,
-        image: { type: 'jpeg', quality: 0.95 },
-        html2canvas: { scale: 1, useCORS: true, logging: false },
-        jsPDF: { unit: 'in', format: 'a4', orientation: 'portrait' },
-      })
-      .from(container)
-      .save()
-  } finally {
-    document.body.removeChild(container)
+/**
+ * Download a filing as PDF by sending its SEC URL to the backend Puppeteer
+ * service, which opens it in headless Chrome and returns a real PDF.
+ */
+async function downloadPdfViaBackend(secUrl: string, filename: string): Promise<void> {
+  const response = await fetch(`/api/pdf?url=${encodeURIComponent(secUrl)}`)
+  if (!response.ok) {
+    const body = await response.text().catch(() => '')
+    throw new Error(`PDF backend returned ${response.status}: ${body}`)
   }
+  const blob = new Blob([await response.blob()], { type: 'application/octet-stream' })
+  const blobUrl = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = blobUrl
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
+}
+
+/**
+ * Trigger a browser file-save dialog for an already-fetched blob.
+ */
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+/**
+ * Fetch the SEC filing index JSON and return the URL of any native PDF file
+ * already hosted there, or null if none exists.
+ *
+ * Index URL pattern:
+ *   /Archives/edgar/data/{cik}/{accessionNoDashes}/{accessionNoDashes}-index.json
+ */
+async function findNativePdf(filing: FilingRecord): Promise<string | null> {
+  const accessionNoDashes = filing.accessionNumber.replaceAll('-', '')
+  const urlObj = new URL(filing.filingUrl)
+  // Strip the filename to get the folder path
+  const parts = urlObj.pathname.split('/')
+  const folderPath = parts.slice(0, -1).join('/')
+  try {
+    const response = await fetch(`/api/sec${folderPath}/${accessionNoDashes}-index.json`)
+    if (!response.ok) return null
+    const data = await response.json() as { directory?: { item?: Array<{ name: string }> } }
+    const items = data?.directory?.item ?? []
+    const pdfFile = items.find((item) => item.name.toLowerCase().endsWith('.pdf'))
+    return pdfFile ? `https://www.sec.gov${folderPath}/${pdfFile.name}` : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Download a filing as PDF — checks for a native SEC-hosted PDF first,
+ * and only invokes the Puppeteer backend as a fallback.
+ */
+async function downloadPdfSmart(
+  filing: FilingRecord,
+  safeName: string,
+  onStep: (msg: string) => void,
+): Promise<void> {
+  const label = `${filing.form} — ${formatDate(filing.filingDate)}`
+  onStep(`Checking for native PDF: ${label}`)
+  const nativePdfUrl = await findNativePdf(filing)
+  if (nativePdfUrl) {
+    onStep(`Downloading native PDF: ${label}`)
+    const proxyUrl = nativePdfUrl.replace('https://www.sec.gov', '/api/sec')
+    const response = await fetch(proxyUrl)
+    if (response.ok) {
+      triggerBlobDownload(new Blob([await response.blob()], { type: 'application/octet-stream' }), safeName)
+      return
+    }
+  }
+  // No native PDF (e.g. Form 4) — render via headless browser
+  onStep(`Converting to PDF via browser: ${label}`)
+  await downloadPdfViaBackend(filing.filingUrl, safeName)
 }
 
 const QUARTERS = [1, 2, 3, 4] as const
 type Quarter = typeof QUARTERS[number]
+
+const FILING_TYPE_OPTIONS: { form: string; description: string }[] = [
+  { form: '10-K',    description: 'Annual report' },
+  { form: '10-K/A',  description: 'Annual report (amendment)' },
+  { form: '10-Q',    description: 'Quarterly report' },
+  { form: '10-Q/A',  description: 'Quarterly report (amendment)' },
+  { form: '8-K',     description: 'Current report' },
+  { form: '8-K/A',   description: 'Current report (amendment)' },
+  { form: 'DEF 14A', description: 'Proxy statement' },
+  { form: 'S-1',     description: 'IPO registration statement' },
+  { form: 'S-1/A',   description: 'IPO registration (amendment)' },
+  { form: '20-F',    description: 'Annual report (foreign issuer)' },
+  { form: '6-K',     description: 'Current report (foreign issuer)' },
+  { form: '4',       description: 'Insider ownership changes' },
+  { form: 'SC 13G',  description: 'Beneficial ownership (passive)' },
+  { form: 'SC 13D',  description: 'Beneficial ownership (active)' },
+]
+
+const DEFAULT_FORM_TYPES = new Set(['10-K', '10-Q'])
 
 function quarterStartDate(year: number, quarter: Quarter): Date {
   return new Date(year, (quarter - 1) * 3, 1)
@@ -141,6 +223,19 @@ function App() {
   const [downloadStep, setDownloadStep] = useState<string | null>(null)
   const [fileType, setFileType] = useState<'htm' | 'pdf'>('htm')
   const [convertingFilingKey, setConvertingFilingKey] = useState<string | null>(null)
+  const [selectedFormTypes, setSelectedFormTypes] = useState<Set<string>>(new Set(DEFAULT_FORM_TYPES))
+
+  function toggleFormType(form: string) {
+    setSelectedFormTypes((prev) => {
+      const next = new Set(prev)
+      if (next.has(form)) {
+        next.delete(form)
+      } else {
+        next.add(form)
+      }
+      return next
+    })
+  }
   const trimmedContactEmail = contactEmail.trim()
   const isContactEmailValid = trimmedContactEmail.length === 0 || EMAIL_PATTERN.test(trimmedContactEmail)
 
@@ -197,6 +292,7 @@ function App() {
 
   const filteredFilings = useMemo(() => {
     return filings.filter((filing) => {
+      if (selectedFormTypes.size > 0 && !selectedFormTypes.has(filing.form)) return false
       const date = new Date(filing.filingDate)
       if (isNaN(date.getTime())) return true
       if (filterStartYear !== '' && filterStartQuarter !== '') {
@@ -209,7 +305,7 @@ function App() {
       }
       return true
     })
-  }, [filings, filterStartYear, filterStartQuarter, filterEndYear, filterEndQuarter])
+  }, [filings, selectedFormTypes, filterStartYear, filterStartQuarter, filterEndYear, filterEndQuarter])
 
   function clearDateFilter() {
     setFilterStartYear('')
@@ -227,16 +323,14 @@ function App() {
       const filing = filteredFilings[i]
       const label = `${filing.form} — ${formatDate(filing.filingDate)}`
       try {
-        setDownloadStep(`Fetching: ${label}`)
-        const proxyUrl = filing.filingUrl.replace('https://www.sec.gov', '/api/sec')
-        const response = await fetch(proxyUrl)
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
         if (fileType === 'pdf') {
-          setDownloadStep(`Converting to PDF: ${label}`)
-          const htmlText = await response.text()
-          const safeName = `${filing.form}_${filing.filingDate}_${filing.primaryDocument.replace(/\.htm$/i, '.pdf')}`.replace(/[/\\:*?"<>|]/g, '_')
-          await downloadAsPdf(htmlText, safeName)
+          const safeName = `${filing.form}_${filing.filingDate}_${filing.primaryDocument.replace(/\.[^.]+$/, '.pdf')}`.replace(/[\/\\:*?"<>|]/g, '_')
+          await downloadPdfSmart(filing, safeName, setDownloadStep)
         } else {
+          setDownloadStep(`Fetching: ${label}`)
+          const proxyUrl = filing.filingUrl.replace('https://www.sec.gov', '/api/sec')
+          const response = await fetch(proxyUrl)
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
           setDownloadStep(`Saving: ${label}`)
           const blob = await response.blob()
           const blobUrl = URL.createObjectURL(blob)
@@ -263,19 +357,13 @@ function App() {
     const label = `${filing.form} — ${formatDate(filing.filingDate)}`
     setConvertingFilingKey(key)
     setDownloadProgress({ done: 0, total: 1, errors: 0 })
-    setDownloadStep(`Fetching: ${label}`)
     try {
-      const proxyUrl = filing.filingUrl.replace('https://www.sec.gov', '/api/sec')
-      const response = await fetch(proxyUrl)
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      setDownloadStep(`Converting to PDF: ${label}`)
-      const htmlText = await response.text()
-      const safeName = `${filing.form}_${filing.filingDate}_${filing.primaryDocument.replace(/\.htm$/i, '.pdf')}`.replace(/[/\\:*?"<>|]/g, '_')
-      await downloadAsPdf(htmlText, safeName)
+      const safeName = `${filing.form}_${filing.filingDate}_${filing.primaryDocument.replace(/\.[^.]+$/, '.pdf')}`.replace(/[\/\\:*?"<>|]/g, '_')
+      await downloadPdfSmart(filing, safeName, setDownloadStep)
       setDownloadProgress({ done: 1, total: 1, errors: 0 })
       setDownloadStep(null)
     } catch (e) {
-      console.error('PDF conversion failed:', e)
+      console.error('PDF download failed:', e)
       setDownloadProgress({ done: 1, total: 1, errors: 1 })
       setDownloadStep(`Failed: ${label}`)
     } finally {
@@ -339,14 +427,13 @@ function App() {
             filingUrl: buildFilingUrl(company.cik, accessionNumber, primaryDocument),
           }
         })
-        .filter((filing) => filing.form === '10-K' || filing.form === '10-Q')
         .filter((filing) => filing.accessionNumber && filing.primaryDocument)
 
       setFilings(recentFilings)
       setFilingsStatus(
         recentFilings.length > 0
-          ? `Showing ${recentFilings.length} recent annual and quarterly filings for ${company.name}.`
-          : `No recent 10-K or 10-Q filings were found for ${company.name}.`,
+          ? `Loaded ${recentFilings.length} filings for ${company.name}.`
+          : `No recent filings were found for ${company.name}.`,
       )
     } catch (error) {
       setFilingsStatus(describeSecError(`Unable to load filings for ${company.ticker}.`, error))
@@ -359,10 +446,11 @@ function App() {
     <main className="app-shell">
       <section className="hero-panel">
         <p className="eyebrow">SEC EDGAR filing retrieval</p>
-        <h1>Find and download a company&apos;s 10-K and 10-Q filings.</h1>
+        <h1>Find and download SEC EDGAR filings.</h1>
         <p className="hero-copy">
-          Search by ticker or company name, pull the latest submission feed from the SEC,
-          and open the filing document directly from the browser.
+          Search by ticker or company name, choose the filing types you need,
+          pull the latest submission feed from the SEC,
+          and open or download documents directly from the browser.
         </p>
         <div className="hero-notes">
           <span>Client-side only</span>
@@ -414,6 +502,23 @@ function App() {
             </button>
           </div>
           <p className="status-text">{directoryStatus}</p>
+
+          <label className="field-label">Filing types</label>
+          <div className="form-type-grid">
+            {FILING_TYPE_OPTIONS.map(({ form, description }) => (
+              <label key={form} className={`form-type-chip ${selectedFormTypes.has(form) ? 'checked' : ''}`}>
+                <input
+                  type="checkbox"
+                  checked={selectedFormTypes.has(form)}
+                  onChange={() => toggleFormType(form)}
+                />
+                <span className="chip-text">
+                  <span className="chip-form">{form}</span>
+                  <span className="chip-desc">{description}</span>
+                </span>
+              </label>
+            ))}
+          </div>
 
           <label className="field-label">Date range filter</label>
           <div className="date-filter">
@@ -499,7 +604,9 @@ function App() {
                 <button
                   key={company.cik}
                   className={`result-card ${selectedCompany?.cik === company.cik ? 'selected' : ''}`}
-                  onClick={() => void loadFilings(company)}
+                  onClick={() => {
+                    void loadFilings(company)
+                  }}
                   type="button"
                 >
                   <span className="result-ticker">{company.ticker}</span>
@@ -513,6 +620,7 @@ function App() {
               </div>
             )}
           </div>
+
         </div>
 
         <div className="filings-panel">
@@ -584,58 +692,60 @@ function App() {
             </div>
           ) : null}
 
-          <p className="status-text">
-            {loadingFilings
-              ? 'Loading filings...'
-              : filteredFilings.length !== filings.length
-                ? `Showing ${filteredFilings.length} of ${filings.length} filings for ${selectedCompany?.name}.`
-                : filingsStatus}
-          </p>
+          <>
+              <p className="status-text">
+                {loadingFilings
+                  ? 'Loading filings...'
+                  : filings.length > 0
+                    ? `Showing ${filteredFilings.length} of ${filings.length} filings for ${selectedCompany?.name}.`
+                    : filingsStatus}
+              </p>
 
-          {filings.length > 0 ? (
-            <div className="filing-grid">
-              {filteredFilings.length > 0 ? filteredFilings.map((filing) => (
-                <article key={`${filing.accessionNumber}-${filing.primaryDocument}`} className="filing-card">
-                  <div className="filing-card-header">
-                    <span className="filing-form">{filing.form}</span>
-                    <span className="filing-date">Filed {formatDate(filing.filingDate)}</span>
-                  </div>
-                  <h3>{filing.description}</h3>
-                  <p>
-                    Report period: <strong>{formatDate(filing.reportDate)}</strong>
-                  </p>
-                  <p className="filing-doc">Document: {filing.primaryDocument}</p>
-                  <div className="filing-actions">
-                    <a href={filing.filingUrl} target="_blank" rel="noreferrer" className="primary-action">
-                      Open filing
-                    </a>
-                    {fileType === 'pdf' ? (
-                      <button
-                        type="button"
-                        className="secondary-action"
-                        onClick={() => void downloadFilingAsPdf(filing)}
-                        disabled={convertingFilingKey === `${filing.accessionNumber}-${filing.primaryDocument}`}
-                      >
-                        {convertingFilingKey === `${filing.accessionNumber}-${filing.primaryDocument}` ? 'Converting…' : 'Download PDF'}
-                      </button>
-                    ) : (
-                      <a href={filing.filingUrl} download className="secondary-action">
-                        Download HTM
-                      </a>
-                    )}
-                  </div>
-                </article>
-              )) : (
+              {filings.length > 0 ? (
+                <div className="filing-grid">
+                  {filteredFilings.length > 0 ? filteredFilings.map((filing) => (
+                    <article key={`${filing.accessionNumber}-${filing.primaryDocument}`} className="filing-card">
+                      <div className="filing-card-header">
+                        <span className="filing-form">{filing.form}</span>
+                        <span className="filing-date">Filed {formatDate(filing.filingDate)}</span>
+                      </div>
+                      <h3>{filing.description}</h3>
+                      <p>
+                        Report period: <strong>{formatDate(filing.reportDate)}</strong>
+                      </p>
+                      <p className="filing-doc">Document: {filing.primaryDocument}</p>
+                      <div className="filing-actions">
+                        <a href={filing.filingUrl} target="_blank" rel="noreferrer" className="primary-action">
+                          Open filing
+                        </a>
+                        {fileType === 'pdf' ? (
+                          <button
+                            type="button"
+                            className="secondary-action"
+                            onClick={() => void downloadFilingAsPdf(filing)}
+                            disabled={convertingFilingKey === `${filing.accessionNumber}-${filing.primaryDocument}`}
+                          >
+                            {convertingFilingKey === `${filing.accessionNumber}-${filing.primaryDocument}` ? 'Converting…' : 'Download PDF'}
+                          </button>
+                        ) : (
+                          <a href={filing.filingUrl} download className="secondary-action">
+                            Download {filing.primaryDocument.toLowerCase().endsWith('.xml') ? 'XML' : 'HTM'}
+                          </a>
+                        )}
+                      </div>
+                    </article>
+                  )) : (
+                    <div className="empty-state">
+                      No filings match the selected date range.
+                    </div>
+                  )}
+                </div>
+              ) : (
                 <div className="empty-state">
-                  No filings match the selected date range.
+                  Filings will appear here after you select a company.
                 </div>
               )}
-            </div>
-          ) : (
-            <div className="empty-state">
-              10-K and 10-Q filings will appear here after you select a company.
-            </div>
-          )}
+            </>
         </div>
       </section>
     </main>
