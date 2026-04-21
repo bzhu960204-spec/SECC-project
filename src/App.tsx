@@ -80,6 +80,9 @@ async function downloadPdfViaBackend(secUrl: string, filename: string): Promise<
   const response = await fetch(`/api/pdf?url=${encodeURIComponent(secUrl)}`)
   if (!response.ok) {
     const body = await response.text().catch(() => '')
+    if (response.status === 502 || response.status === 503) {
+      throw new Error(`PDF server is not running. Start it with: npm run dev:pdf`)
+    }
     throw new Error(`PDF backend returned ${response.status}: ${body}`)
   }
   const blob = new Blob([await response.blob()], { type: 'application/octet-stream' })
@@ -224,6 +227,7 @@ function App() {
   const [fileType, setFileType] = useState<'htm' | 'pdf'>('htm')
   const [convertingFilingKey, setConvertingFilingKey] = useState<string | null>(null)
   const [selectedFormTypes, setSelectedFormTypes] = useState<Set<string>>(new Set(DEFAULT_FORM_TYPES))
+  const [downloadErrors, setDownloadErrors] = useState<string[]>([])
 
   function toggleFormType(form: string) {
     setSelectedFormTypes((prev) => {
@@ -318,7 +322,9 @@ function App() {
     if (filteredFilings.length === 0) return
     setDownloadProgress({ done: 0, total: filteredFilings.length, errors: 0 })
     setDownloadStep(null)
+    setDownloadErrors([])
     let errors = 0
+    const errorMessages: string[] = []
     for (let i = 0; i < filteredFilings.length; i++) {
       const filing = filteredFilings[i]
       const label = `${filing.form} — ${formatDate(filing.filingDate)}`
@@ -343,8 +349,11 @@ function App() {
           document.body.removeChild(a)
           setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
         }
-      } catch {
+      } catch (e) {
         errors++
+        const reason = e instanceof Error ? e.message : String(e)
+        errorMessages.push(`${label}: ${reason}`)
+        setDownloadErrors([...errorMessages])
         setDownloadStep(`Failed: ${label}`)
       }
       setDownloadProgress({ done: i + 1, total: filteredFilings.length, errors })
@@ -357,6 +366,7 @@ function App() {
     const label = `${filing.form} — ${formatDate(filing.filingDate)}`
     setConvertingFilingKey(key)
     setDownloadProgress({ done: 0, total: 1, errors: 0 })
+    setDownloadErrors([])
     try {
       const safeName = `${filing.form}_${filing.filingDate}_${filing.primaryDocument.replace(/\.[^.]+$/, '.pdf')}`.replace(/[\/\\:*?"<>|]/g, '_')
       await downloadPdfSmart(filing, safeName, setDownloadStep)
@@ -364,7 +374,9 @@ function App() {
       setDownloadStep(null)
     } catch (e) {
       console.error('PDF download failed:', e)
+      const reason = e instanceof Error ? e.message : String(e)
       setDownloadProgress({ done: 1, total: 1, errors: 1 })
+      setDownloadErrors([`${label}: ${reason}`])
       setDownloadStep(`Failed: ${label}`)
     } finally {
       setConvertingFilingKey(null)
@@ -639,12 +651,12 @@ function App() {
                   <button
                     type="button"
                     className={`type-btn ${fileType === 'htm' ? 'active' : ''}`}
-                    onClick={() => { setFileType('htm'); setDownloadProgress(null); setDownloadStep(null) }}
+                    onClick={() => { setFileType('htm'); setDownloadProgress(null); setDownloadStep(null); setDownloadErrors([]) }}
                   >HTM</button>
                   <button
                     type="button"
                     className={`type-btn ${fileType === 'pdf' ? 'active' : ''}`}
-                    onClick={() => { setFileType('pdf'); setDownloadProgress(null); setDownloadStep(null) }}
+                    onClick={() => { setFileType('pdf'); setDownloadProgress(null); setDownloadStep(null); setDownloadErrors([]) }}
                   >PDF</button>
                 </div>
                 <button
@@ -674,7 +686,7 @@ function App() {
                   <button
                     type="button"
                     className="progress-dismiss-btn"
-                    onClick={() => { setDownloadProgress(null); setDownloadStep(null) }}
+                    onClick={() => { setDownloadProgress(null); setDownloadStep(null); setDownloadErrors([]) }}
                   >
                     Dismiss
                   </button>
@@ -688,6 +700,13 @@ function App() {
               </div>
               {downloadStep ? (
                 <p className="progress-step">{downloadStep}</p>
+              ) : null}
+              {downloadErrors.length > 0 ? (
+                <ul className="error-log">
+                  {downloadErrors.map((msg, i) => (
+                    <li key={i} className="error-log-item">{msg}</li>
+                  ))}
+                </ul>
               ) : null}
             </div>
           ) : null}

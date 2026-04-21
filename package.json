@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "dev:pdf": "node server/pdf-server.js",
-    "dev:all": "node server/pdf-server.js & vite",
+    "dev:all": "concurrently --names \"pdf,vite\" --prefix-colors \"yellow,cyan\" \"node server/pdf-server.js\" \"vite\"",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview"
@@ -24,6 +24,7 @@
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.1",
+    "concurrently": "^9.2.1",
     "eslint": "^9.39.4",
     "eslint-plugin-react-hooks": "^7.0.1",
     "eslint-plugin-react-refresh": "^0.5.2",
