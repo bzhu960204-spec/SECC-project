@@ -43,3 +43,9 @@ Desktop.ini
 # Downloaded SEC files (if saved locally during dev)
 *.pdf
 *.htm
+
+# wrangler files
+.wrangler
+.dev.vars*
+!.dev.vars.example
+!.env.example
