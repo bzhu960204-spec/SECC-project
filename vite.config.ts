@@ -1,6 +1,8 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
+import { cloudflare } from "@cloudflare/vite-plugin";
+
 // Update CONTACT_EMAIL to your own address for SEC Fair Access compliance.
 // This value is injected by Vite's Node process, so it actually reaches SEC servers.
 const CONTACT_EMAIL = process.env.SEC_CONTACT_EMAIL ?? 'not-provided'
@@ -8,7 +10,7 @@ const SEC_USER_AGENT = `SECC Project SEC Filings Downloader (contact=${CONTACT_E
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), cloudflare()],
   server: {
     proxy: {
       // PDF generation backend (Node + Puppeteer)
